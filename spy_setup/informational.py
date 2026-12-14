@@ -1,11 +1,26 @@
 """Pure informational SPY levels; not entry signals or a delivery queue.
 
 build_events(record, now) returns all currently eligible events, sorted by close
-then ID. Common fields: id, version, session_date, kind, timeframe ("1" for range, "5"/"10" for BB),
-event_at (UTC candle close), informational=True. Range events include range_high
-and range_low; crossings also include close, previous_close and direction
-("above"/"below"). BB events include period, deviations, upper, lower,
-previous_upper and previous_lower. Prices refer only to SPY.
+then ID. Common fields: id, version, session_date, kind, timeframe, event_at (UTC
+candle close), informational=True. Prices refer only to SPY.
+
+Opening-range breakout (ORB) flow, all including range_high and range_low:
+- opening_range_ready ("1"): first 15 regular-session minutes (09:30-09:45 ET).
+- orb_break_above/below ("5"): while watching, a completed 09:30-aligned 5m
+  candle closes strictly above the high / below the low. Not confirmed yet.
+- orb_confirmed_above/below ("1"): the very next 1m candle also closes strictly
+  beyond the same line. Includes break_at and break_close.
+- orb_failed_above/below ("1"): that next 1m candle does not close beyond the
+  line. The flow returns to watching, so the next 5m close outside notifies again.
+- orb_fakeout_above/below ("5"): after a confirmation, the first later 5m close
+  that is no longer beyond the confirmed line (back inside, or through the other
+  side). The flow returns to watching on that same close, so an opposite-side
+  close is also reported as a new break. Break/confirm/fail events include close and direction.
+The state machine is rebuilt from the session's minutes on every call; a
+confirm/fail is only returned when its 5m break was itself eligible to notify.
+
+BB events ("5"/"10") include period, deviations, upper, lower, previous_upper
+and previous_lower, plus close, previous_close and direction.
 
 Bands use completed regular-session closes, a 20-bar SMA and population standard
 deviation, including each evaluated candle in its own band. Both current and
@@ -26,7 +41,7 @@ from math import fsum, sqrt
 from core import market_calendar
 from core.session_bars import session_time, utc, validate_record
 
-VERSION = 'spy-informational-v2'
+VERSION = 'spy-informational-v3'
 PERIOD = 20
 DEVIATIONS = 2.0
 FRESH_SECONDS = 90
@@ -39,6 +54,43 @@ def _bands(candles):
     mean = fsum(values) / PERIOD
     deviation = sqrt(fsum((value - mean) ** 2 for value in values) / PERIOD)
     return mean + DEVIATIONS * deviation, mean - DEVIATIONS * deviation
+
+
+def _beyond(direction, close, high, low):
+    return close > high if direction == 'above' else close < low
+
+
+def _orb_flow(minutes, high, low, levels, fresh, emit):
+    """Watch 5m closes outside the range; the next 1m close confirms or fails."""
+    state, direction, pending = 'watching', None, None
+    for index in range(15, len(minutes)):
+        bar = minutes[index]
+        if state == 'pending':
+            outcome = 'confirmed' if _beyond(direction, bar['close'], high, low) else 'failed'
+            if pending['eligible'] and fresh(bar):
+                emit(f'orb_{outcome}_{direction}', '1', bar, direction=direction,
+                     close=bar['close'], break_at=pending['end'].isoformat(),
+                     break_close=pending['close'], **levels)
+            state = 'confirmed' if outcome == 'confirmed' else 'watching'
+            if state == 'watching':
+                direction = None
+        if (index + 1) % 5:
+            continue  # not the last minute of a 09:30-aligned 5m candle
+        if state == 'confirmed' and not _beyond(direction, bar['close'], high, low):
+            if fresh(bar):
+                emit(f'orb_fakeout_{direction}', '5', bar, direction=direction,
+                     close=bar['close'], **levels)
+            state, direction = 'watching', None
+        if state == 'watching':
+            side = ('above' if bar['close'] > high else
+                    'below' if bar['close'] < low else None)
+            if side:
+                if fresh(bar):
+                    emit(f'orb_break_{side}', '5', bar, direction=side,
+                         close=bar['close'], **levels)
+                state, direction = 'pending', side
+                pending = dict(end=bar['end'], close=bar['close'],
+                               eligible=bar['ready'] <= bar['end'] + _GRACE)
 
 
 def build_events(record, now):
@@ -91,16 +143,7 @@ def build_events(record, now):
             levels = dict(range_high=high, range_low=low)
             if fresh(minutes[14]):
                 emit('opening_range_ready', '1', minutes[14], **levels)
-            for index in range(15, len(minutes)):
-                previous, current = minutes[index - 1:index + 1]
-                if not fresh(current) or not timely(previous):
-                    continue
-                direction = ('above' if previous['close'] <= high < current['close'] else
-                             'below' if previous['close'] >= low > current['close'] else None)
-                if direction:
-                    emit(f'opening_range_cross_{direction}', '1', current,
-                         direction=direction, close=current['close'],
-                         previous_close=previous['close'], **levels)
+            _orb_flow(minutes, high, low, levels, fresh, emit)
 
         for timeframe in (5, 10):
             candles = []

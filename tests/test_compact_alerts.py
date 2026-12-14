@@ -76,14 +76,47 @@ def test_detailed_snapshot_still_has_levels_context_and_event_times():
     assert 'Unvalidated rules' in embed.footer.text
 
 
-@pytest.mark.parametrize('direction,icon', [('above', '🟢'), ('below', '🔴')])
-def test_opening_cross_headline_is_a_level_event_not_persistent_bias(direction, icon):
-    event = dict(kind=f'opening_range_cross_{direction}', direction=direction,
-                 timeframe='1', close=765.86, previous_close=764.62,
-                 event_at='2026-09-24T16:16:00+00:00')
+RANGE = dict(range_high=765.10, range_low=763.40, event_at='2026-09-24T16:16:00+00:00')
+
+
+@pytest.mark.parametrize('direction,color,line', [('above', 0xA8E6A3, '$765.10 high'),
+                                                  ('below', 0xF5A9A9, '$763.40 low')])
+def test_orb_break_is_light_colored_and_asks_for_confirmation(direction, color, line):
+    event = dict(RANGE, kind=f'orb_break_{direction}', direction=direction, timeframe='5', close=765.86)
     before = deepcopy(event)
     embed = informational_embed(event)
     compact(embed)
-    assert embed.title == f'{icon} SPY {direction.upper()} OPENING RANGE'
-    assert embed.description == '$765.86 · 1m +1.24 · 09:16 AM PDT'
+    assert embed.title.endswith(f'SPY 5m CLOSE {direction.upper()} OPENING RANGE · NEEDS 1m CONFIRM')
+    assert embed.color.value == color
+    assert embed.description == f'$765.86 vs {line} · 09:16 AM PDT'
     assert event == before
+
+
+@pytest.mark.parametrize('direction,title,color', [
+    ('above', '🟢 SPY ORB BREAKOUT CONFIRMED · CALLS', 0x2ECC71),
+    ('below', '🔴 SPY ORB BREAKDOWN CONFIRMED · PUTS', 0xE74C3C)])
+def test_orb_confirmation_is_full_color_with_side(direction, title, color):
+    event = dict(RANGE, kind=f'orb_confirmed_{direction}', direction=direction, timeframe='1', close=765.86)
+    embed = informational_embed(event)
+    compact(embed)
+    assert embed.title == title
+    assert embed.color.value == color
+
+
+def test_orb_failed_confirmation_says_back_to_watching():
+    event = dict(RANGE, kind='orb_failed_above', direction='above', timeframe='1', close=765.00)
+    embed = informational_embed(event)
+    compact(embed)
+    assert embed.title == '⚪ SPY ORB CONFIRM FAILED · BACK TO WATCHING 5m'
+    assert embed.description == '1m closed $765.00, not above $765.10 high · 09:16 AM PDT'
+
+
+@pytest.mark.parametrize('direction,lost', [('above', 'breakout'), ('below', 'breakdown')])
+def test_orb_fakeout_warns_back_inside(direction, lost):
+    event = dict(RANGE, kind=f'orb_fakeout_{direction}', direction=direction, timeframe='5', close=764.00)
+    embed = informational_embed(event)
+    compact(embed)
+    assert embed.title == '⚠️ SPY POSSIBLE ORB FAKEOUT · 5m CLOSED BACK INSIDE'
+    assert embed.color.value == 0xF1C40F
+    assert embed.description == (f'$764.00 vs $763.40–$765.10 range · {lost} lost'
+                                 ' · watching 5m again · 09:16 AM PDT')

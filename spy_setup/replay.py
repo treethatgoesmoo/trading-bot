@@ -88,3 +88,61 @@ def replay_session(day, now, *, client_factory=None):
             embeds.append(embed)
     logger.info('Replay computed session=%s transitions=%d triggered=%d shown=%d', day, len(seen), triggered, len(embeds))
     return embeds, f'{LABEL} | {day} | {VERSION}\n{len(seen)} transitions; {triggered} triggered entries; {len(embeds)} shown (cap {MAX_EVENTS}).\n{ASSUMPTION}'
+
+
+ORB_KINDS = ('opening_range_ready', 'orb_')
+MAX_ORB_EVENTS = 25
+
+
+def replay_orb_session(day, now, *, client_factory=None):
+    """ORB-flow replay: one request, isolated client, real informational embeds.
+
+    Recomputes the live informational rules one minute at a time, as if each
+    candle arrived five seconds after its close, and keeps the opening-range
+    and ORB break/confirm/fail/fakeout events. Nothing is written or journaled.
+    """
+    from spy_setup.informational import VERSION as INFO_VERSION, build_events
+    from spy_setup.informational_delivery import informational_embed
+    replay_date(day.isoformat(), now)
+    client = (client_factory or AlpacaClient)(purpose='unspecified')
+    opening = session_time(day, 9, 30)
+    closing = session_time(day, *market_calendar.close_time(day))
+    try:
+        started = time.monotonic()
+        logger.info('ORB replay fetching session=%s request=1/1', day)
+        bars = client.stock_history_ohlc(day, end_time=closing.astimezone(market_calendar.ET).strftime('%H:%M:%S'))
+        record = new_record(day)
+        update_record(record, bars, now, data_cutoff=closing)
+        expected = int((closing - opening).total_seconds() / 60)
+        if (len(record['bars']) != expected or any(
+                utc(row['timestamp']) != opening + timedelta(minutes=i)
+                for i, row in enumerate(record['bars']))):
+            raise ValueError('Incomplete historical session; replay aborted.')
+        logger.info('ORB replay fetched session=%s bars=%d elapsed=%.2fs', day, len(record['bars']), time.monotonic() - started)
+    finally:
+        client.close()
+    # Copies only: never falsify receipts in normalized evidence, even in memory.
+    current = dict(record, bars=[dict(row, available_at=(utc(row['timestamp']) + timedelta(seconds=65)).isoformat())
+                                 for row in record['bars']])
+    seen, found = set(), []
+    for minute in range(15, expected):
+        at = opening + timedelta(minutes=minute, seconds=5)
+        for event in build_events(current, at):
+            if event['kind'].startswith(ORB_KINDS) and event['id'] not in seen:
+                seen.add(event['id'])
+                found.append(event)
+    counts = {}
+    for event in found:
+        name = event['kind'].replace('_above', '').replace('_below', '')
+        counts[name] = counts.get(name, 0) + 1
+    embeds = []
+    for event in found[:MAX_ORB_EVENTS]:
+        embed = informational_embed(event)
+        embed.title = f'{LABEL} | {day}\n{embed.title}'
+        embeds.append(embed)
+    breakdown = ', '.join(f'{count} {name.replace("orb_", "").replace("_", " ")}'
+                          for name, count in counts.items() if name.startswith('orb_')) or 'no 5m breaks'
+    logger.info('ORB replay computed session=%s events=%d shown=%d', day, len(found), len(embeds))
+    summary = (f'{LABEL} | {day} | {INFO_VERSION} ORB flow\n{breakdown}; '
+               f'{len(embeds)} of {len(found)} events shown (cap {MAX_ORB_EVENTS}).\n{ASSUMPTION}')
+    return embeds, summary

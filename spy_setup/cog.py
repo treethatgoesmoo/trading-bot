@@ -521,55 +521,78 @@ class SpySetupCog(commands.Cog, name='SpySetup'):
     @commands.command(name='replay', help='Replay a prior session: !replay [YYYY-MM-DD]. Makes up to six historical requests.')
     @commands.max_concurrency(1, per=commands.BucketType.default, wait=False)
     async def replay(self, ctx, session: str = None):
-        logger.info('Replay requested')
+        await self._run_replay(ctx, session, orb=False)
+
+    @commands.command(name='orbreplay', help='Replay a prior session\'s ORB 5m break / 1m confirm / fakeout alerts: !orbreplay [YYYY-MM-DD]. One historical request.')
+    @commands.max_concurrency(1, per=commands.BucketType.default, wait=False)
+    async def orb_replay(self, ctx, session: str = None):
+        await self._run_replay(ctx, session, orb=True)
+
+    async def _run_replay(self, ctx, session, *, orb):
+        """Shared private-channel, cooldown and cancellation handling for replays."""
+        name = 'ORB replay' if orb else 'Replay'
+        logger.info('%s requested', name)
         if not self._private(ctx):
-            logger.info('Replay rejected: private_channel_required')
+            logger.info('%s rejected: private_channel_required', name)
             await ctx.send('Historical replay is available only in the configured private channel.')
             return
-        from spy_setup.replay import LABEL, replay_date, replay_session
+        from spy_setup.replay import LABEL, replay_date, replay_orb_session, replay_session
         try:
             day = replay_date(session, self._now())
         except ValueError as exc:
-            logger.info('Replay rejected: invalid_session')
+            logger.info('%s rejected: invalid_session', name)
             await ctx.send(f'{LABEL}: {exc}')
             return
         if self._unloading or not config.market_data_configured():
-            logger.info('Replay rejected: shutdown_or_missing_credentials')
+            logger.info('%s rejected: shutdown_or_missing_credentials', name)
             await ctx.send(f'{LABEL}: unavailable during shutdown or without provider credentials.')
             return
         # No await between validation and cooldown reservation. Invalid requests
-        # never reset or consume another invocation's reservation.
+        # never reset or consume another invocation's reservation. Both replay
+        # commands share one per-channel cooldown.
         clock = time.monotonic()
         remaining = self._replay_next.get(ctx.channel.id, 0) - clock
         if remaining > 0:
             raise commands.CommandOnCooldown(commands.Cooldown(1, 300), remaining, commands.BucketType.channel)
         self._replay_next[ctx.channel.id] = clock + 300
         started = time.monotonic()
-        logger.info('Replay accepted session=%s', day)
+        logger.info('%s accepted session=%s', name, day)
         task = asyncio.current_task()
         self._replay_tasks.add(task)
         try:
-            await ctx.send(f'{LABEL} | {day}: fetching target plus five prior sessions (up to six requests). '
-                           'Historical simulation only; no live-state changes. Times are Pacific.')
+            if orb:
+                await ctx.send(f'{LABEL} | {day}: fetching that session (one request) and replaying the ORB '
+                               '5m break / 1m confirm / fakeout alerts. Historical simulation only; '
+                               'no live-state changes. Times are Pacific.')
+            else:
+                await ctx.send(f'{LABEL} | {day}: fetching target plus five prior sessions (up to six requests). '
+                               'Historical simulation only; no live-state changes. Times are Pacific.')
             try:
-                embeds, summary = await self._call(replay_session, day, self._now())
+                embeds, summary = await self._call(replay_orb_session if orb else replay_session, day, self._now())
             except Exception as exc:
                 from core.safe_logging import failure_location
-                logger.error('Replay failed session=%s elapsed=%.2fs %s', day, time.monotonic() - started, failure_location(exc))
+                logger.error('%s failed session=%s elapsed=%.2fs %s', name, day, time.monotonic() - started, failure_location(exc))
                 await ctx.send(f'{LABEL} | {day}: unavailable—historical access, data completeness or provider failure. No replay alerts generated.')
                 return
             # One embed per send avoids Discord's combined 6000-character limit.
             # Send failures are not automatically retried.
             for index, embed in enumerate(embeds, 1):
-                logger.info('Replay sending session=%s embed=%d/%d', day, index, len(embeds))
+                logger.info('%s sending session=%s embed=%d/%d', name, day, index, len(embeds))
                 await ctx.send(embed=embed)
             await ctx.send(summary)
-            logger.info('Replay delivered session=%s embeds=%d elapsed=%.2fs', day, len(embeds), time.monotonic() - started)
+            logger.info('%s delivered session=%s embeds=%d elapsed=%.2fs', name, day, len(embeds), time.monotonic() - started)
         finally:
             self._replay_tasks.discard(task)
 
     @replay.error
     async def replay_error(self, ctx, error):
+        await self._replay_error(ctx, error)
+
+    @orb_replay.error
+    async def orb_replay_error(self, ctx, error):
+        await self._replay_error(ctx, error)
+
+    async def _replay_error(self, ctx, error):
         import math
         from core.safe_logging import failure_location
         error = getattr(error, 'original', error)
@@ -582,7 +605,8 @@ class SpySetupCog(commands.Cog, name='SpySetup'):
             await ctx.send('A replay is already running. Please wait for it to finish.')
         elif isinstance(error, commands.UserInputError):
             logger.info('Replay rejected: invalid_arguments')
-            await ctx.send('Use !replay [YYYY-MM-DD] with a prior trading date.')
+            command = getattr(getattr(ctx, 'command', None), 'name', None) or 'replay'
+            await ctx.send(f'Use !{command} [YYYY-MM-DD] with a prior trading date.')
         else:
             logger.error('Replay command failed %s', failure_location(error))
             await ctx.send('Replay failed unexpectedly. Check the local bot log. Messages already sent will not be retried.')

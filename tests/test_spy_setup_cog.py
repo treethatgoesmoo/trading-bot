@@ -161,14 +161,15 @@ def test_collector_requests_spy_stock_ohlcv(tmp_path, monkeypatch):
         assert calls[0][1]['symbol'] == 'SPY'
         assert calls[0][1]['interval'] == '1m'
         assert state['requests']['current']['succeeded'] == 1
-        # One setup transition, two range notifications, one independent early warning.
+        # One setup transition, the range announcement (the 9:46 1m close is not a
+        # 5m ORB close), one independent early warning.
         assert len(state['deliveries']) == 1
         assert state['deliveries'][0]['delivery'] == 'sent'
-        assert len(channel.sent) == 4
+        assert len(channel.sent) == 3
         from spy_setup.early_shift_delivery import delivery_counts as early_counts
         assert early_counts(tmp_path, DAY)['sent'] == 1
         from spy_setup.informational_delivery import delivery_counts
-        assert delivery_counts(tmp_path, DAY)['sent'] == 2
+        assert delivery_counts(tmp_path, DAY)['sent'] == 1
     asyncio.run(run())
 
 

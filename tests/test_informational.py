@@ -66,23 +66,103 @@ def test_opening_range_not_early_or_backfilled():
     assert build_events(data, at(15, 91)) == []
 
 
+def orb(events):
+    return [event for event in events if event['kind'].startswith('orb_')]
+
+
+def after_break(events):
+    """ORB events other than the 5m break, which stays fresh for 90 seconds."""
+    return [event for event in orb(events) if not event['kind'].startswith('orb_break_')]
+
+
+# Range is 99.9-100.1 (flat 100 closes). 5m candles end after minutes 20, 25, 30...
 @pytest.mark.parametrize('price,direction', [(102, 'above'), (98, 'below')])
-def test_range_cross_requires_new_crossing(price, direction):
-    data = record([100] * 15 + [price, price, price])
-    first = build_events(data, at(16))
-    crosses = [e for e in first if e['kind'].startswith('opening_range_cross_')]
-    assert len(crosses) == 1
-    assert crosses[0]['kind'] == f'opening_range_cross_{direction}'
-    assert crosses[0]['close'] == price
-    assert build_events(data, at(18)) == []
+def test_5m_close_outside_range_is_an_unconfirmed_break(price, direction):
+    data = record([100] * 19 + [price])
+    assert orb(build_events(data, at(19))) == []
+    events = orb(build_events(data, at(20)))
+    assert kinds(events) == [f'orb_break_{direction}']
+    assert events[0]['timeframe'] == '5'
+    assert events[0]['close'] == price
+    assert events[0]['range_high'] == 100.1 and events[0]['range_low'] == 99.9
 
 
-def test_range_touch_is_not_cross_but_recross_has_new_identity():
-    data = record([100] * 15 + [100.1, 102, 100, 102])
-    assert not any('cross' in e['kind'] for e in build_events(data, at(16)))
-    first = next(e for e in build_events(data, at(17)) if 'cross' in e['kind'])
-    again = next(e for e in build_events(data, at(19)) if 'cross' in e['kind'])
-    assert first['id'] != again['id']
+def test_1m_moves_between_5m_closes_do_not_notify():
+    data = record([100] * 16 + [102, 102, 100, 100])
+    for end in (17, 18, 19, 20):
+        assert orb(build_events(data, at(end))) == []
+
+
+@pytest.mark.parametrize('price,direction', [(102, 'above'), (98, 'below')])
+def test_next_1m_close_beyond_line_confirms(price, direction):
+    data = record([100] * 19 + [price, price])
+    assert kinds(orb(build_events(data, at(21)))) == [f'orb_break_{direction}',
+                                                      f'orb_confirmed_{direction}']
+    events = after_break(build_events(data, at(21)))
+    event = events[0]
+    assert event['timeframe'] == '1'
+    assert event['close'] == price
+    assert event['break_close'] == price
+    assert event['break_at'] == at(20, 0).isoformat()
+    assert event['event_at'] == at(21, 0).isoformat()
+
+
+@pytest.mark.parametrize('price,direction', [(102, 'above'), (98, 'below')])
+def test_next_1m_close_back_inside_fails_and_rearms(price, direction):
+    # 9:50 5m close breaks, 9:51 1m fails; 9:55 5m close outside breaks again.
+    data = record([100] * 19 + [price, 100, 100, 100, 100, price, 100])
+    assert kinds(after_break(build_events(data, at(21)))) == [f'orb_failed_{direction}']
+    again = orb(build_events(data, at(25)))
+    assert kinds(again) == [f'orb_break_{direction}']
+    assert kinds(after_break(build_events(data, at(26)))) == [f'orb_failed_{direction}']
+
+
+def test_close_exactly_on_line_fails_confirmation():
+    data = record([100] * 19 + [102, 100.1])
+    assert kinds(after_break(build_events(data, at(21)))) == ['orb_failed_above']
+
+
+def test_failed_break_still_outside_at_next_5m_close_breaks_again():
+    data = record([100] * 19 + [102, 100, 102, 102, 102, 102])
+    assert kinds(after_break(build_events(data, at(21)))) == ['orb_failed_above']
+    assert kinds(orb(build_events(data, at(25)))) == ['orb_break_above']
+
+
+def test_confirmed_break_stays_quiet_until_fakeout_then_rearms():
+    closes = [100] * 19 + [102] * 11            # break 9:50, confirm 9:51, still above 9:55/10:00
+    closes += [100] * 5                         # 10:05 5m close back inside: fakeout, re-arm
+    closes += [100] * 4 + [98, 98]              # 10:10 breaks below, 10:11 confirms
+    data = record(closes)
+    assert kinds(after_break(build_events(data, at(21)))) == ['orb_confirmed_above']
+    for end in (25, 30):
+        assert orb(build_events(data, at(end))) == []
+    fakeout = orb(build_events(data, at(35)))
+    assert kinds(fakeout) == ['orb_fakeout_above']
+    assert fakeout[0]['timeframe'] == '5' and fakeout[0]['close'] == 100
+    assert kinds(orb(build_events(data, at(40)))) == ['orb_break_below']
+    assert kinds(after_break(build_events(data, at(41)))) == ['orb_confirmed_below']
+
+
+def test_confirmed_break_flipping_to_other_side_is_fakeout_and_new_break():
+    data = record([100] * 19 + [102] * 2 + [100] * 3 + [98])
+    assert set(kinds(orb(build_events(data, at(25))))) == {'orb_fakeout_above', 'orb_break_below'}
+
+
+def test_failed_confirmation_never_reports_fakeout():
+    data = record([100] * 19 + [102, 100, 100, 100, 100, 100])
+    assert not any('fakeout' in kind for kind in kinds(build_events(data, at(25))))
+
+
+def test_confirmation_needs_a_notifiable_break():
+    data = record([100] * 19 + [102, 102])
+    data['bars'][19]['available_at'] = at(20, 91).isoformat()   # break arrived too late
+    assert orb(build_events(data, at(21))) == []
+
+
+def test_retired_one_minute_range_crossings_never_emit():
+    data = record([100] * 15 + [102, 102, 98, 98])
+    for end in range(16, 20):
+        assert not any('cross' in kind for kind in kinds(build_events(data, at(end))))
 
 
 @pytest.mark.parametrize('timeframe', [5, 10])
@@ -124,9 +204,9 @@ def test_bb_requires_complete_aligned_block(timeframe):
 def test_returns_all_fresh_events_not_only_latest():
     data = record([100] * 209 + [110])
     events = build_events(data, at(210))
-    assert set(kinds(events)) == {'opening_range_cross_above', 'bb_cross_above'}
+    assert set(kinds(events)) == {'orb_break_above', 'bb_cross_above'}
     assert len({e['id'] for e in events}) == 3
-    assert {e['timeframe'] for e in events} == {'1', '5', '10'}
+    assert {e['timeframe'] for e in events} == {'5', '10'}
     assert events == sorted(events, key=lambda e: (e['event_at'], e['id']))
 
 
@@ -192,7 +272,6 @@ def test_retired_one_minute_and_unsupported_thirty_minute_bb_never_emit():
         events = build_events(data, at(end))
         assert bb(events, 1) == []
         assert bb(events, 30) == []
-    assert 'opening_range_cross_above' in kinds(build_events(data, at(21)))
 
 
 def test_ten_minute_bb_cannot_warm_up_on_early_close():
