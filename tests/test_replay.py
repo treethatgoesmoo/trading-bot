@@ -10,7 +10,7 @@ import config
 from core import market_calendar
 from core.session_bars import session_time
 from spy_setup.cog import SpySetupCog
-from spy_setup.replay import LABEL, replay_date, replay_session
+from spy_setup.replay import LABEL, MAX_ORB_EVENTS, replay_date, replay_orb_session, replay_session
 
 DAY = date(2026, 9, 8)
 NOW = session_time(date(2026, 9, 9), 10)
@@ -165,3 +165,70 @@ def test_early_close_request_uses_calendar_and_pacific_standard_time():
     assert provider.calls[0][1]['end_time'] == '13:00:00'
     assert len(provider.responses[0]) == 210
     assert embeds == [] and '0 triggered entries' in summary
+
+
+class OrbProvider(Provider):
+    """Flat 100 range (99-101); 9:50 5m close breaks above, 9:51 confirms,
+    10:05 5m close is back inside (fakeout)."""
+
+    def stock_history_ohlc(self, day, **kwargs):
+        rows = super().stock_history_ohlc(day, **kwargs)
+        for i in range(19, 30):
+            rows[i].update(open=101.5, high=102, low=101.2, close=101.5)
+        return rows
+
+
+def test_orb_replay_uses_one_request_and_real_alert_embeds():
+    provider = OrbProvider(events=False)
+    embeds, summary = replay_orb_session(DAY, NOW, client_factory=lambda **_: provider)
+    assert len(provider.calls) == 1 and provider.closed
+    titles = [embed.title.split('\n', 1)[1] for embed in embeds]
+    assert titles == ['📏 SPY OPENING RANGE',
+                      '↗️ SPY 5m CLOSE ABOVE OPENING RANGE · NEEDS 1m CONFIRM',
+                      '🟢 SPY ORB BREAKOUT CONFIRMED · CALLS',
+                      '⚠️ SPY POSSIBLE ORB FAKEOUT · 5m CLOSED BACK INSIDE']
+    for embed in embeds:
+        assert embed.title.startswith(f'{LABEL} | {DAY}\n') and len(embed) < 6000
+        assert 'PDT' in embed.description
+    assert '1 break, 1 confirmed, 1 fakeout' in summary and 'Assumes' in summary
+
+
+def test_orb_replay_quiet_day_and_bad_data():
+    embeds, summary = replay_orb_session(DAY, NOW, client_factory=lambda **_: Provider(events=False))
+    assert len(embeds) == 1 and 'no 5m breaks' in summary  # range announcement only
+    provider = Provider(gap=True)
+    with pytest.raises(ValueError):
+        replay_orb_session(DAY, NOW, client_factory=lambda **_: provider)
+    assert provider.closed
+
+
+def test_orb_replay_caps_embeds():
+    class Choppy(Provider):
+        def stock_history_ohlc(self, day, **kwargs):
+            rows = super().stock_history_ohlc(day, **kwargs)
+            for i in range(19, len(rows), 5):   # every 5m close above, next 1m back inside
+                rows[i].update(high=102, close=101.5)
+            return rows
+    embeds, summary = replay_orb_session(DAY, NOW, client_factory=lambda **_: Choppy(events=False))
+    assert len(embeds) == MAX_ORB_EVENTS and f'{MAX_ORB_EVENTS} of' in summary
+
+
+@pytest.mark.asyncio
+async def test_orbreplay_command_shares_private_channel_and_cooldown(tmp_path):
+    cog = SpySetupCog(None, data_client=object(), directory=tmp_path)
+    ctx = SimpleNamespace(channel=SimpleNamespace(id=123), send=AsyncMock())
+    embeds = [SimpleNamespace()]
+    with patch.object(config, 'SPX_CHANNEL_ID', 123), \
+            patch.multiple(config, ALPACA_API_KEY_ID='test', ALPACA_API_SECRET_KEY='test-secret'), \
+            patch('spy_setup.replay.replay_orb_session', return_value=(embeds, 'orb summary')) as run:
+        await SpySetupCog.orb_replay.callback(cog, ctx)
+        assert run.call_count == 1
+        sent = [call.kwargs.get('embed') or call.args[0] for call in ctx.send.await_args_list]
+        assert embeds[0] in sent and 'orb summary' in sent
+        with pytest.raises(Exception) as blocked:
+            await SpySetupCog.replay.callback(cog, ctx)
+        assert 'cooldown' in type(blocked.value).__name__.lower()
+    other = SimpleNamespace(channel=SimpleNamespace(id=999), send=AsyncMock())
+    with patch.object(config, 'SPX_CHANNEL_ID', 123):
+        await SpySetupCog.orb_replay.callback(cog, other)
+    assert 'private channel' in other.send.await_args.args[0]

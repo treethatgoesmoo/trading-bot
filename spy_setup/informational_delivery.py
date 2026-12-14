@@ -7,7 +7,7 @@ are logged safely and contained. Cancellation propagates; an invalid state
 object still raises through cog._guard.
 
 Each event has its own exclusive journal under
-informational-v2/YYYY-MM-DD/<sha256(event id)>.json. ANY existing path blocks a
+informational-v3/YYYY-MM-DD/<sha256(event id)>.json. ANY existing path blocks a
 retry, including corrupt, suppressed, failed or uncertain intents. This favors
 lost notifications over duplicates: even a definitely rejected send is not
 retried. Publication-disabled observations are durably suppressed. Events not
@@ -41,7 +41,7 @@ from spy_setup.informational import VERSION, FRESH_SECONDS, build_events
 logger = logging.getLogger(__name__)
 STATUSES = ('sent', 'failed', 'unknown', 'suppressed')
 SEND_TIMEOUT_SECONDS = 30
-_JOURNAL_ROOT = 'informational-v2'
+_JOURNAL_ROOT = 'informational-v3'
 
 
 def _day(value):
@@ -170,18 +170,41 @@ def _blocked(cog, event, now):
     return None
 
 
+_LIGHT_GREEN, _LIGHT_RED = 0xA8E6A3, 0xF5A9A9
+_GREEN, _RED, _GREY, _BLUE, _YELLOW = 0x2ECC71, 0xE74C3C, 0x95A5A6, 0x3498DB, 0xF1C40F
+
+
 def informational_embed(event):
-    """Render SPY levels in Pacific time without implying entry/fill advice."""
+    """Render SPY levels in Pacific time without implying fills or contracts."""
     kind = event['kind']
     direction = event.get('direction')
-    color = 0x2ECC71 if direction == 'above' else 0xE74C3C if direction == 'below' else 0x3498DB
+    above = direction == 'above'
+
+    def line():
+        return f"${event['range_high']:.2f} high" if above else f"${event['range_low']:.2f} low"
     if kind == 'opening_range_ready':
-        title = '📏 SPY OPENING RANGE'
-        detail = f"${event['range_low']:.2f}–${event['range_high']:.2f}"
+        title, color = '📏 SPY OPENING RANGE', _BLUE
+        detail = f"${event['range_low']:.2f}–${event['range_high']:.2f} · watching 5m closes"
+    elif kind.startswith('orb_break_'):
+        title = f"{'↗️' if above else '↘️'} SPY 5m CLOSE {direction.upper()} OPENING RANGE · NEEDS 1m CONFIRM"
+        color = _LIGHT_GREEN if above else _LIGHT_RED
+        detail = f"${event['close']:.2f} vs {line()}"
+    elif kind.startswith('orb_confirmed_'):
+        title = ('🟢 SPY ORB BREAKOUT CONFIRMED · CALLS' if above
+                 else '🔴 SPY ORB BREAKDOWN CONFIRMED · PUTS')
+        color = _GREEN if above else _RED
+        detail = f"1m closed ${event['close']:.2f} {direction} {line()}"
+    elif kind.startswith('orb_failed_'):
+        title, color = '⚪ SPY ORB CONFIRM FAILED · BACK TO WATCHING 5m', _GREY
+        detail = f"1m closed ${event['close']:.2f}, not {direction} {line()}"
+    elif kind.startswith('orb_fakeout_'):
+        title, color = '⚠️ SPY POSSIBLE ORB FAKEOUT · 5m CLOSED BACK INSIDE', _YELLOW
+        detail = (f"${event['close']:.2f} vs ${event['range_low']:.2f}–${event['range_high']:.2f}"
+                  f" range · {'breakout' if above else 'breakdown'} lost · watching 5m again")
     else:
-        icon = '🟢' if direction == 'above' else '🔴'
-        label = 'OPENING RANGE' if kind.startswith('opening_range_cross_') else f"{event['timeframe']}m BB"
-        title = f'{icon} SPY {direction.upper()} {label}'
+        icon = '🟢' if above else '🔴'
+        title = f"{icon} SPY {direction.upper()} {event['timeframe']}m BB"
+        color = _GREEN if above else _RED
         change = event['close'] - event['previous_close']
         detail = f"${event['close']:.2f} · {event['timeframe']}m {change:+.2f}"
     return discord.Embed(title=title, color=color,

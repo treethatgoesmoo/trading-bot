@@ -76,7 +76,7 @@ async def test_real_poll_range_without_setup_or_history_saved_before_send(servic
         assert state['requests']['current']['succeeded'] == 1
         assert state['observations'] == state['deliveries'] == []
         assert state['previous_bars'] == []
-        journals = list(s.directory.glob('informational-v2/*/*.json'))
+        journals = list(s.directory.glob('informational-v3/*/*.json'))
         assert len(journals) == 1
         assert json.loads(journals[0].read_text())['status'] == 'unknown'
         assert s.trace == ['current']  # No history request precedes the send.
@@ -173,7 +173,8 @@ async def test_real_poll_setup_and_informational_messages_have_independent_ledge
 
     cog.data_client = BreakoutProvider()
     await cog.poll_once()
-    assert len(channel.sent) == 4
+    # The 9:46 one-minute breakout close is not a 5m close: no ORB break alert yet.
+    assert len(channel.sent) == 3
     setup_alerts = [item['embed'] for item in channel.sent if 'SETUP ·' in item['embed'].title]
     assert len(setup_alerts) == 1
     assert 'FORMING' in setup_alerts[0].title
@@ -184,14 +185,10 @@ async def test_real_poll_setup_and_informational_messages_have_independent_ledge
     assert early_counts(tmp_path, state['session_date'])['sent'] == 1
     informational = [item['embed'] for item in channel.sent
                      if 'OPENING RANGE' in item['embed'].title]
-    assert len(informational) == 2
-    assert {embed.title for embed in informational} == {
-        '📏 SPY OPENING RANGE',
-        '🟢 SPY ABOVE OPENING RANGE',
-    }
+    assert [embed.title for embed in informational] == ['📏 SPY OPENING RANGE']
     assert len(state['deliveries']) == 1
     assert state['deliveries'][0]['delivery'] == 'sent'
-    assert delivery_counts(tmp_path, state['session_date'])['sent'] == 2
+    assert delivery_counts(tmp_path, state['session_date'])['sent'] == 1
 
 
 @pytest.mark.asyncio

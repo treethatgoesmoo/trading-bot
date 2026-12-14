@@ -52,7 +52,7 @@ def prepared(tmp_path, monkeypatch, channel=None):
 
 
 def journals(tmp_path):
-    return sorted((tmp_path / 'informational-v2' / str(DAY)).glob('*.json'))
+    return sorted((tmp_path / 'informational-v3' / str(DAY)).glob('*.json'))
 
 
 def journal(tmp_path):
@@ -79,7 +79,7 @@ def test_durable_intent_precedes_send_and_duplicate_restart_does_not_retry(tmp_p
         assert len(channel.sent) == 1
         assert state == before
         assert delivery.delivery_counts(tmp_path, DAY) == dict(sent=1, failed=0, unknown=0, suppressed=0)
-        assert {p.name for p in tmp_path.iterdir()} == {'informational-v2'}
+        assert {p.name for p in tmp_path.iterdir()} == {'informational-v3'}
     asyncio.run(run())
 
 
@@ -351,7 +351,7 @@ def test_delivery_counts_missing_is_read_only_and_corrupt_is_unknown(tmp_path):
     for index, status in enumerate(delivery.STATUSES):
         item = dict(event, id=event['id'] + f'-{index}')
         delivery._reserve(tmp_path, item, at(15), status, 'test')
-    folder = tmp_path / 'informational-v2' / str(DAY)
+    folder = tmp_path / 'informational-v3' / str(DAY)
     (folder / 'corrupt.json').write_text('{')
     (folder / 'ignored.tmp').write_text('{')
     before = {p: p.read_bytes() for p in folder.iterdir()}
@@ -359,20 +359,20 @@ def test_delivery_counts_missing_is_read_only_and_corrupt_is_unknown(tmp_path):
     assert {p: p.read_bytes() for p in folder.iterdir()} == before
 
 
-def test_v2_journals_do_not_read_or_rewrite_v1(tmp_path, monkeypatch):
+def test_v3_journals_do_not_read_or_rewrite_v2(tmp_path, monkeypatch):
     async def run():
         cog, state, channel = prepared(tmp_path, monkeypatch)
         event = delivery.build_events(state['record'], cog._now())[0]
-        old_id = event['id'].replace('spy-informational-v2', 'spy-informational-v1')
-        folder = tmp_path / 'informational-v1' / str(DAY)
+        old_id = event['id'].replace('spy-informational-v3', 'spy-informational-v2')
+        folder = tmp_path / 'informational-v2' / str(DAY)
         folder.mkdir(parents=True)
         old_path = folder / delivery._filename(old_id)
-        old_path.write_text(json.dumps(dict(id=old_id, version='spy-informational-v1', status='sent')))
+        old_path.write_text(json.dumps(dict(id=old_id, version='spy-informational-v2', status='sent')))
         before = old_path.read_bytes()
         assert delivery.delivery_counts(tmp_path, DAY) == dict(sent=0, failed=0, unknown=0, suppressed=0)
         await delivery.publish_events(cog, state)
         assert len(channel.sent) == 1
-        assert journal(tmp_path)['version'] == 'spy-informational-v2'
+        assert journal(tmp_path)['version'] == 'spy-informational-v3'
         assert old_path.read_bytes() == before
         assert delivery.delivery_counts(tmp_path, DAY) == dict(sent=1, failed=0, unknown=0, suppressed=0)
     asyncio.run(run())
