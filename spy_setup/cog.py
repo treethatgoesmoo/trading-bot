@@ -523,7 +523,7 @@ class SpySetupCog(commands.Cog, name='SpySetup'):
     async def replay(self, ctx, session: str = None):
         await self._run_replay(ctx, session, orb=False)
 
-    @commands.command(name='orbreplay', help='Replay a prior session\'s ORB 5m break / 1m confirm / fakeout alerts: !orbreplay [YYYY-MM-DD]. One historical request.')
+    @commands.command(name='orbreplay', help='Replay a session\'s ORB 5m break / 1m confirm / fakeout alerts: !orbreplay [YYYY-MM-DD]. Today works after the close. One historical request.')
     @commands.max_concurrency(1, per=commands.BucketType.default, wait=False)
     async def orb_replay(self, ctx, session: str = None):
         await self._run_replay(ctx, session, orb=True)
@@ -538,7 +538,7 @@ class SpySetupCog(commands.Cog, name='SpySetup'):
             return
         from spy_setup.replay import LABEL, replay_date, replay_orb_session, replay_session
         try:
-            day = replay_date(session, self._now())
+            day = replay_date(session, self._now(), allow_closed_today=orb)
         except ValueError as exc:
             logger.info('%s rejected: invalid_session', name)
             await ctx.send(f'{LABEL}: {exc}')

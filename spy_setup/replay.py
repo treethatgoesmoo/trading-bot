@@ -3,6 +3,7 @@ from datetime import date, timedelta
 import re
 import logging
 import time
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -17,21 +18,41 @@ ASSUMPTION = 'Assumes history ready before open and each candle received 5 secon
 MAX_EVENTS = 10
 
 
-def replay_date(value, now):
+TODAY_SETTLE = timedelta(minutes=5)
+
+
+def _today_closed(today, now):
+    """True once today's full session (including early closes) has settled."""
+    return (market_calendar.is_trading_day(today)
+            and utc(now) >= session_time(today, *market_calendar.close_time(today)) + TODAY_SETTLE)
+
+
+def replay_date(value, now, *, allow_closed_today=False):
+    """Prior trading session within 30 days; optionally today once it has closed."""
     today = utc(now).astimezone(market_calendar.ET).date()
+    today_ok = allow_closed_today and _today_closed(today, now)
     if value is None:
-        day = today - timedelta(days=1)
+        day = today if today_ok else today - timedelta(days=1)
         while not market_calendar.is_trading_day(day):
             day -= timedelta(days=1)
     else:
         if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
-            raise ValueError('Use !replay [YYYY-MM-DD].')
+            raise ValueError('Use a YYYY-MM-DD date, for example 2026-09-08.')
         try:
             day = date.fromisoformat(value)
         except ValueError:
             raise ValueError('Invalid calendar date.') from None
+    if day == today and today_ok:
+        return day
+    if allow_closed_today and day == today and market_calendar.is_trading_day(today):
+        settle = (session_time(today, *market_calendar.close_time(today)) + TODAY_SETTLE)
+        raise ValueError("Today's session can be replayed from "
+                         f"{settle.astimezone(ZoneInfo('America/Los_Angeles')).strftime('%I:%M %p %Z')}, "
+                         'after the market closes.')
     if not today - timedelta(days=30) <= day < today or not market_calendar.is_trading_day(day):
-        raise ValueError('Choose a prior trading session within the last 30 calendar days; today/future dates are not allowed.')
+        raise ValueError('Choose a prior trading session within the last 30 calendar days'
+                         + ('; today is allowed after the close' if allow_closed_today else
+                            '; today/future dates are not allowed') + '.')
     return day
 
 
@@ -97,13 +118,14 @@ MAX_ORB_EVENTS = 25
 def replay_orb_session(day, now, *, client_factory=None):
     """ORB-flow replay: one request, isolated client, real informational embeds.
 
+    Accepts today's session once it has closed (plus a five-minute settle).
     Recomputes the live informational rules one minute at a time, as if each
     candle arrived five seconds after its close, and keeps the opening-range
     and ORB break/confirm/fail/fakeout events. Nothing is written or journaled.
     """
     from spy_setup.informational import VERSION as INFO_VERSION, build_events
     from spy_setup.informational_delivery import informational_embed
-    replay_date(day.isoformat(), now)
+    replay_date(day.isoformat(), now, allow_closed_today=True)
     client = (client_factory or AlpacaClient)(purpose='unspecified')
     opening = session_time(day, 9, 30)
     closing = session_time(day, *market_calendar.close_time(day))
