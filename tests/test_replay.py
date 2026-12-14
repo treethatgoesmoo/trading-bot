@@ -232,3 +232,36 @@ async def test_orbreplay_command_shares_private_channel_and_cooldown(tmp_path):
     with patch.object(config, 'SPX_CHANNEL_ID', 123):
         await SpySetupCog.orb_replay.callback(cog, other)
     assert 'private channel' in other.send.await_args.args[0]
+
+
+# 2026-09-08 closes 16:00 ET (13:00 PDT); 2026-11-27 is an early close (13:00 ET).
+@pytest.mark.parametrize('day,before,after', [
+    (DAY, session_time(DAY, 16, 4), session_time(DAY, 16, 5)),
+    (date(2026, 11, 27), session_time(date(2026, 11, 27), 13, 4), session_time(date(2026, 11, 27), 13, 5))])
+def test_orb_replay_allows_today_only_after_close(day, before, after):
+    with pytest.raises(ValueError, match='after the market closes'):
+        replay_date(day.isoformat(), before, allow_closed_today=True)
+    assert replay_date(day.isoformat(), after, allow_closed_today=True) == day
+    assert replay_date(None, after, allow_closed_today=True) == day       # default is today once closed
+    assert replay_date(None, before, allow_closed_today=True) < day       # still the prior session
+    with pytest.raises(ValueError, match='today/future dates are not allowed'):
+        replay_date(day.isoformat(), after)                                # !replay is unchanged
+    assert replay_date(None, after) < day
+
+
+def test_orb_replay_today_still_rejects_future_and_non_trading_days():
+    after = session_time(DAY, 17)
+    for value in ['2026-09-09', '2026-09-07', '2026-08-01']:
+        with pytest.raises(ValueError, match='today is allowed after the close'):
+            replay_date(value, after, allow_closed_today=True)
+    saturday = session_time(date(2026, 9, 12), 12)
+    assert replay_date(None, saturday, allow_closed_today=True) == date(2026, 9, 11)
+
+
+def test_orb_replay_runs_for_today_after_close():
+    provider = OrbProvider(events=False)
+    embeds, summary = replay_orb_session(DAY, session_time(DAY, 16, 30),
+                                         client_factory=lambda **_: provider)
+    assert len(provider.calls) == 1 and len(embeds) == 4 and str(DAY) in summary
+    with pytest.raises(ValueError):
+        replay_orb_session(DAY, session_time(DAY, 15), client_factory=lambda **_: OrbProvider(events=False))
